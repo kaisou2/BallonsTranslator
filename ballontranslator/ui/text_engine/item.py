@@ -45,6 +45,7 @@ from .font_family import (
     qfont_with_family,
 )
 from .editing.context_menu import create_text_edit_context_menu
+from .editing.ime import prepare_input_method_events, replacement_span
 from ..misc import td_pattern, table_pattern
 from .horizontal_layout import HorizontalTextDocumentLayout
 from .layout import DocumentFontSizes, font_point_size
@@ -255,6 +256,16 @@ class TextBlkItem(QGraphicsTextItem):
             e.accept()
             return
         self._vertical_navigation_y = None
+        pending_selection = self.pre_editing and self.input_method_removed > 0
+        for part in prepare_input_method_events(e, self.textCursor(), pending_selection):
+            self._apply_input_method_event(part)
+        # Preedit text and attributes live in QTextLayout, so they need an
+        # explicit surface invalidation even when the document revision does
+        # not change. The next paint is cached until another IME event.
+        self.geometry_controller.invalidate_surface_cache()
+        self._update_nonlinear_editing_ui()
+
+    def _apply_input_method_event(self, e: QInputMethodEvent) -> None:
         if not self.pre_editing:
             cursor = self.textCursor()
             self.input_method_from = cursor.selectionStart()
@@ -269,22 +280,11 @@ class TextBlkItem(QGraphicsTextItem):
         replacement_length = e.replacementLength()
         replacement_start = None
         replacement_end = None
-        if replacement_length > 0:
-            cursor = self.textCursor()
-            document_end = max(0, self.document().characterCount() - 1)
-            replacement_start = max(
-                0,
-                min(
-                    document_end,
-                    cursor.position() + e.replacementStart(),
-                ),
-            )
-            replacement_end = min(
-                document_end, replacement_start + replacement_length
-            )
+        if replacement_length or (e.commitString() and e.replacementStart()):
+            replacement_start, replacement_end = replacement_span(self.textCursor(), e)
             self.input_method_from = replacement_start
-            self.input_method_removed = replacement_end - replacement_start
-        if e.commitString():
+            self.input_method_removed += replacement_end - replacement_start
+        if e.commitString() or replacement_length:
             cursor = self.textCursor()
             # Qt deletes a selection when preedit starts. Keep the eventual
             # commit in that same document command, as in the paired editor.
@@ -301,8 +301,9 @@ class TextBlkItem(QGraphicsTextItem):
                 prepare_cursor.setPosition(
                     replacement_end, QTextCursor.MoveMode.KeepAnchor
                 )
-            prepare_ruby_insertion(prepare_cursor, e.commitString())
-            if replacement_length == 0:
+            if e.commitString():
+                prepare_ruby_insertion(prepare_cursor, e.commitString())
+            if replacement_start is None:
                 cursor = prepare_cursor
             super().setTextCursor(cursor)
             try:
@@ -319,11 +320,6 @@ class TextBlkItem(QGraphicsTextItem):
             self.input_method_from = -1
             self.input_method_removed = 0
             self.input_method_text = ''
-        # Preedit text and attributes live in QTextLayout, so they need an
-        # explicit surface invalidation even when the document revision does
-        # not change. The next paint is cached until another IME event.
-        self.geometry_controller.invalidate_surface_cache()
-        self._update_nonlinear_editing_ui()
 
     def _reset_ime(self) -> None:
         """Cancel native composition while the paired editor is still attached.

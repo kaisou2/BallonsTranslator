@@ -27,7 +27,7 @@ from qtpy.QtGui import (
     QTextCharFormat,
     QTextCursor,
 )
-from qtpy.QtTest import QTest
+from qtpy.QtTest import QSignalSpy, QTest
 from qtpy.QtWidgets import (
     QApplication,
     QGraphicsItem,
@@ -2004,7 +2004,7 @@ class TextTransformUndoTest(TextTransformTestBase):
     def test_ime_completion_preserves_paired_history_and_new_edits(self) -> None:
         for vertical in (False, True):
             for selected in (False, True):
-                for finish in ('focus', 'end', 'deactivate', 'hide', 'commit'):
+                for finish in ('focus', 'end', 'deactivate', 'hide', 'commit', 'next'):
                     with self.subTest(vertical=vertical, selected=selected, finish=finish):
                         host = QWidget()
                         canvas = Canvas(host)
@@ -2053,10 +2053,20 @@ class TextTransformUndoTest(TextTransformTestBase):
                                     event.setCommitString('unwanted')
                                 item.inputMethodEvent(event)
 
-                            if finish == 'commit':
-                                event = QInputMethodEvent()
+                            committed = finish in ('commit', 'next')
+                            if committed:
+                                preedit = 'n' if finish == 'next' else ''
+                                event = QInputMethodEvent(preedit, [])
                                 event.setCommitString('中')
                                 item.inputMethodEvent(event)
+                                if preedit:
+                                    self.assertTrue(item.pre_editing)
+                                    self.assertEqual(
+                                        item.textCursor().block().layout().preeditAreaText(),
+                                        preedit,
+                                    )
+                                    self.assertEqual(edit.toPlainText(), item.toPlainText())
+                                    item.inputMethodEvent(QInputMethodEvent())
                             else:
                                 with patch.object(QApplication.inputMethod(), 'reset', side_effect=reset) as reset_input:
                                     if finish == 'focus':
@@ -2073,9 +2083,9 @@ class TextTransformUndoTest(TextTransformTestBase):
                                 item.inputMethodEvent(event)
                             self.assertFalse(item.pre_editing)
                             self.assertEqual(item.textCursor().block().layout().preeditAreaText(), '')
-                            settled = ('中bc12' if selected else 'abc12中') if finish == 'commit' else ('bc12' if selected else 'abc12')
+                            settled = ('中bc12' if selected else 'abc12中') if committed else ('bc12' if selected else 'abc12')
                             history = ['abc', 'abc1', 'abc12']
-                            if selected or finish == 'commit':
+                            if selected or committed:
                                 history.append(settled)
                             self.assertEqual(item.toPlainText(), settled)
                             self.assertEqual(edit.toPlainText(), settled)
@@ -2323,6 +2333,67 @@ class TextTransformUndoTest(TextTransformTestBase):
 
         self.assertEqual(edit.toPlainText(), 'a\U0001f600')
         self.assertEqual(propagated, [(1, 1, '\U0001f600', False)])
+
+    def test_pair_editor_publishes_commit_before_next_preedit(self) -> None:
+        _item, pair = self._make_pair(0, '😀X!', False)
+        self.addCleanup(pair.close)
+        edit = pair.e_trans
+        pair.show()
+        edit.setFocus()
+        self.app.processEvents()
+        cursor = edit.textCursor()
+        cursor.setPosition(3)
+        edit.setTextCursor(cursor)
+        changes = QSignalSpy(edit.propagate_user_edited)
+
+        QApplication.sendEvent(edit, QInputMethodEvent('안', []))
+        combined = QInputMethodEvent('ㄴ', [])
+        combined.setCommitString('안', -1, 1)
+        QApplication.sendEvent(edit, combined)
+        self.assertEqual(edit.toPlainText(), '😀안!')
+        self.assertEqual(edit.textCursor().block().layout().preeditAreaText(), 'ㄴ')
+        self.assertEqual(list(changes), [[2, 1, '안', False]])
+
+        commit = QInputMethodEvent()
+        commit.setCommitString('녕')
+        QApplication.sendEvent(edit, commit)
+        self.assertEqual(edit.toPlainText(), '😀안녕!')
+        self.assertEqual(list(changes), [[2, 1, '안', False], [3, 0, '녕', False]])
+
+    def test_ime_replacement_keeps_selection_and_undo_ranges_in_sync(self) -> None:
+        for selected, offset, length, expected, edits in (
+            (False, -1, 0, 'A안BC!', [[1, 0, '안', False]]),
+            (True, 0, 0, 'AB안!', [[2, 1, '안', False]]),
+            (True, -1, 1, 'A안!', [[1, 2, '안', False]]),
+            # A disjoint edit must leave B and its formatting untouched.
+            (True, -2, 1, '안B!', [[2, 1, '', False], [0, 1, '안', False]]),
+        ):
+            for composing in (False, True):
+                with self.subTest(expected=expected, composing=composing):
+                    _item, pair = self._make_pair(0, 'ABC!', False)
+                    self.addCleanup(pair.close)
+                    edit = pair.e_trans
+                    pair.show()
+                    edit.setFocus()
+                    self.app.processEvents()
+                    cursor = edit.textCursor()
+                    cursor.setPosition(2)
+                    if selected:
+                        cursor.setPosition(3, QTextCursor.MoveMode.KeepAnchor)
+                    edit.setTextCursor(cursor)
+                    changes = QSignalSpy(edit.propagate_user_edited)
+                    if composing:
+                        QApplication.sendEvent(edit, QInputMethodEvent('아', []))
+                    commit = QInputMethodEvent('ㄴ', [])
+                    commit.setCommitString('안', offset, length)
+                    QApplication.sendEvent(edit, commit)
+                    QApplication.sendEvent(edit, QInputMethodEvent())
+                    self.assertEqual(edit.toPlainText(), expected)
+                    self.assertEqual(list(changes), edits)
+                    for _ in edits:
+                        edit.undo()
+                    self.assertEqual(edit.toPlainText(), 'ABC!')
+                    pair.hide()
 
     def test_pair_editor_emits_empty_ime_replacement_range(self):
         _item, pair = self._make_pair(0, 'aX', False)

@@ -10,6 +10,7 @@ import numpy as np
 from ...custom_widget import ScrollBar, Widget, SeparatorWidget
 from ..item import TextBlock
 from .context_menu import create_text_edit_context_menu
+from .ime import prepare_input_method_events, replacement_span
 from ballontranslator.utils.config import pcfg
 from ...spellcheck import (
     SpellCheckHighlighter,
@@ -515,34 +516,44 @@ class SourceTextEdit(QTextEdit):
         return super().wheelEvent(event)
 
     def inputMethodEvent(self, e: QInputMethodEvent) -> None:
+        if self.isReadOnly():
+            super().inputMethodEvent(e)
+            return
+        pending_selection = self.pre_editing and self.input_method_removed > 0
+        for part in prepare_input_method_events(e, self.textCursor(), pending_selection):
+            self._apply_input_method_event(part)
+
+    def _apply_input_method_event(self, e: QInputMethodEvent) -> None:
         if not self.pre_editing:
             cursor = self.textCursor()
             self.input_method_from = cursor.selectionStart()
             self.input_method_removed = (
                 cursor.selectionEnd() - cursor.selectionStart()
             )
-        if e.replacementLength() > 0:
-            cursor = self.textCursor()
-            document_end = max(0, self.document().characterCount() - 1)
-            replacement_start = max(
-                0,
-                min(
-                    document_end,
-                    cursor.position() + e.replacementStart(),
-                ),
-            )
-            replacement_end = min(
-                document_end,
-                replacement_start + e.replacementLength(),
-            )
+        if e.replacementLength() or (e.commitString() and e.replacementStart()):
+            replacement_start, replacement_end = replacement_span(self.textCursor(), e)
             self.input_method_from = replacement_start
-            self.input_method_removed = replacement_end - replacement_start
+            self.input_method_removed += replacement_end - replacement_start
         if e.preeditString() == '':
             self.pre_editing = False
             self.input_method_text = e.commitString()
         else:
             self.pre_editing = True
-        super().inputMethodEvent(e)
+        if (
+            (e.commitString() or e.replacementLength())
+            and self.input_method_removed > 0
+            and self.document().availableUndoSteps() > self.old_undo_steps
+        ):
+            # Qt removed the selection when composition started. Undo the
+            # deletion and the eventual commit together in both documents.
+            cursor = self.textCursor()
+            cursor.joinPreviousEditBlock()
+            try:
+                super().inputMethodEvent(e)
+            finally:
+                cursor.endEditBlock()
+        else:
+            super().inputMethodEvent(e)
         if (
             e.preeditString() == ''
             and not e.commitString()
